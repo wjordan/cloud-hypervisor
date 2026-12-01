@@ -1,9 +1,12 @@
 // Copyright 2019 Intel Corporation. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::os::unix::io::AsRawFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Barrier, Mutex};
+use std::time::Duration;
 use std::{io, result};
 
 use event_monitor::event;
@@ -12,7 +15,8 @@ use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use serde_with::{Bytes, serde_as};
 use vhost::vhost_user::message::{
-    VhostUserMMap, VhostUserMMapFlags, VhostUserProtocolFeatures, VhostUserVirtioFeatures,
+    FrontendReq, VhostUserHeaderFlag, VhostUserMMap, VhostUserMMapFlags, VhostUserProtocolFeatures,
+    VhostUserShMemConfig, VhostUserVirtioFeatures,
 };
 use vhost::vhost_user::{
     FrontendReqHandler, HandlerResult, VhostUserFrontend, VhostUserFrontendReqHandler,
@@ -35,6 +39,7 @@ use crate::{
 
 const NUM_QUEUE_OFFSET: usize = 1;
 const DEFAULT_QUEUE_NUMBER: usize = 2;
+const LEGACY_FS_SHMEM: u64 = 1 << 21;
 
 pub type State = VhostUserState<VirtioFsConfig>;
 
@@ -169,7 +174,7 @@ pub(super) fn restore_fs_protocol_features(
     features: u64,
     saved: u64,
 ) -> Result<u64> {
-    let legacy = 1u64 << 21;
+    let legacy = LEGACY_FS_SHMEM;
     let shmem = VhostUserProtocolFeatures::SHMEM.bits();
     if dax && saved & legacy != 0 && saved & shmem == 0 {
         let translated = (saved & !legacy) | shmem;
@@ -181,6 +186,65 @@ pub(super) fn restore_fs_protocol_features(
     }
     vu.set_protocol_features_vhost_user(features, saved)?;
     Ok(saved)
+}
+
+// The vhost frontend only permits GET_SHMEM_CONFIG with the standard SHMEM bit.
+// The legacy protocol uses the same request and response with a different bit.
+// A current backend can advertise GPA_ADDRESSES at that position. Require a
+// valid window reply before treating it as a DAX backend.
+fn legacy_shmem_config(socket: &mut UnixStream) -> io::Result<VhostUserShMemConfig> {
+    let header =
+        |flags, size| [u32::from(FrontendReq::GET_SHMEM_CONFIG), flags, size].map(u32::to_ne_bytes);
+    socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+    socket.write_all(header(1, 0).as_flattened())?;
+    let mut reply = [[0u8; 4]; 3];
+    socket.read_exact(reply.as_flattened_mut())?;
+    if reply
+        != header(
+            1 | VhostUserHeaderFlag::REPLY.bits(),
+            size_of::<VhostUserShMemConfig>() as u32,
+        )
+    {
+        return Err(io::Error::other("Invalid legacy SHMEM configuration reply"));
+    }
+    let mut config = VhostUserShMemConfig::default();
+    socket.read_exact(config.as_mut_slice())?;
+    socket.set_read_timeout(None)?;
+    Ok(config)
+}
+
+fn fs_shmem_config(
+    vu: &mut VhostUserHandle,
+    features: u64,
+    protocol: &mut u64,
+) -> Result<VhostUserShMemConfig> {
+    if *protocol & VhostUserProtocolFeatures::SHMEM.bits() != 0 {
+        return vu
+            .socket_handle()
+            .get_shmem_config()
+            .map_err(Error::VhostUserGetShmemConfig);
+    }
+    if features & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits() == 0 {
+        return Err(Error::DaxNotSupported);
+    }
+    let legacy = *protocol | LEGACY_FS_SHMEM;
+    match vu.set_protocol_features_vhost_user(features, legacy) {
+        Ok(()) => {}
+        Err(Error::UnsupportedProtocolFeatures(_)) => return Err(Error::DaxNotSupported),
+        Err(err) => return Err(err),
+    }
+    let frontend = vu.socket_handle();
+    // SAFETY: frontend owns the socket throughout duplication. No other thread
+    // uses this handle before device construction finishes.
+    let fd = unsafe { BorrowedFd::borrow_raw(frontend.as_raw_fd()) };
+    let config = fd
+        .try_clone_to_owned()
+        .and_then(|fd| legacy_shmem_config(&mut UnixStream::from(fd)))
+        .map_err(|e| {
+            Error::VhostUserGetShmemConfig(vhost::vhost_user::Error::SocketError(e).into())
+        })?;
+    *protocol = legacy;
+    Ok(config)
 }
 
 impl Fs {
@@ -274,26 +338,17 @@ impl Fs {
                     | VhostUserProtocolFeatures::SHMEM;
             }
 
-            let (acked_features, acked_protocol_features) =
+            let (acked_features, mut acked_protocol_features) =
                 vu.negotiate_features_vhost_user(avail_features, avail_protocol_features)?;
 
-            // If the user explicitly asked for DAX but the daemon didn't ack
-            // SHMEM, fail loudly at startup instead of silently degrading.
-            if dax_enabled
-                && (acked_protocol_features & VhostUserProtocolFeatures::SHMEM.bits()) == 0
-            {
-                return Err(Error::DaxNotSupported);
-            }
-
-            // Learn the cache window size from the daemon. virtio-fs always uses
-            // a single region; anything else is a protocol violation.
-            if acked_protocol_features & VhostUserProtocolFeatures::SHMEM.bits() != 0 {
-                let shmem_config = vu
-                    .socket_handle()
-                    .get_shmem_config()
-                    .map_err(Error::VhostUserGetShmemConfig)?;
+            if dax_enabled {
+                let shmem_config =
+                    fs_shmem_config(&mut vu, acked_features, &mut acked_protocol_features)?;
                 if shmem_config.nregions != 1 {
                     return Err(Error::FsUnexpectedShmemRegions(shmem_config.nregions));
+                }
+                if shmem_config.memory_sizes[0] == 0 {
+                    return Err(Error::DaxNotSupported);
                 }
                 dax_cache_size = Some(shmem_config.memory_sizes[0]);
             }

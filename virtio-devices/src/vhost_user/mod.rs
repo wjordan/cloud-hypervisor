@@ -1059,6 +1059,91 @@ mod tests {
     }
 
     #[test]
+    fn fresh_dax_mount_negotiates_legacy_or_standard_shmem() {
+        use seccompiler::SeccompAction;
+        use vhost::vhost_user::message::VhostUserShMemConfig;
+        use vm_memory::ByteValued;
+
+        const LEGACY: u64 = 1 << 21;
+        let standard = VhostUserProtocolFeatures::SHMEM.bits();
+        let window = 256 << 20;
+        for (offered, expected, supports_window) in [
+            (LEGACY, LEGACY, true),
+            (standard | LEGACY, standard, true),
+            (LEGACY, LEGACY, false),
+        ] {
+            let dir = TempDir::new_with_prefix("/tmp/vhost-fs-dax-").unwrap();
+            let path = dir.as_path().join("backend.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let backend = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let reply = |s: &mut UnixStream, request, bytes: &[u8]| {
+                    for field in [
+                        u32::from(request),
+                        1 | VhostUserHeaderFlag::REPLY.bits(),
+                        bytes.len() as u32,
+                    ] {
+                        s.write_all(&field.to_ne_bytes()).unwrap();
+                    }
+                    s.write_all(bytes).unwrap();
+                };
+                read_request(&mut stream, FrontendReq::SET_OWNER);
+                read_request(&mut stream, FrontendReq::GET_FEATURES);
+                reply(
+                    &mut stream,
+                    FrontendReq::GET_FEATURES,
+                    &VhostUserVirtioFeatures::PROTOCOL_FEATURES
+                        .bits()
+                        .to_ne_bytes(),
+                );
+                for negotiated in if expected == LEGACY {
+                    vec![0, LEGACY]
+                } else {
+                    vec![standard]
+                } {
+                    read_request(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES);
+                    reply(
+                        &mut stream,
+                        FrontendReq::GET_PROTOCOL_FEATURES,
+                        &offered.to_ne_bytes(),
+                    );
+                    assert_eq!(
+                        read_request(&mut stream, FrontendReq::SET_PROTOCOL_FEATURES),
+                        negotiated.to_ne_bytes()
+                    );
+                }
+                read_request(&mut stream, FrontendReq::GET_SHMEM_CONFIG);
+                if !supports_window {
+                    return;
+                }
+                reply(
+                    &mut stream,
+                    FrontendReq::GET_SHMEM_CONFIG,
+                    VhostUserShMemConfig::new(1, &[window]).as_slice(),
+                );
+            });
+            let result = Fs::new(
+                "fs0".into(),
+                path.to_str().unwrap(),
+                "shared",
+                1,
+                128,
+                true,
+                SeccompAction::Allow,
+                EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+                false,
+                None,
+            );
+            if supports_window {
+                assert_eq!(result.unwrap().1, Some(window));
+            } else {
+                assert!(matches!(result, Err(Error::VhostUserGetShmemConfig(_))));
+            }
+            backend.join().unwrap();
+        }
+    }
+
+    #[test]
     fn restored_protocol_features_must_be_supported() {
         let mq = VhostUserProtocolFeatures::MQ.bits();
         let config = VhostUserProtocolFeatures::CONFIG.bits();
